@@ -1,0 +1,486 @@
+
+# =========================================
+# 1. IMPORTS
+# =========================================
+import pymysql
+
+import requests
+import json
+
+# Use the existing cursor and database connection
+# from your Flask application.
+
+OLLAMA_URL = "http://localhost:11434/api/chat"
+OLLAMA_MODEL = "gemma3:4b"
+conn=pymysql.connect(host="localhost",
+
+                user="root",
+                password="12345678",
+                database="collegeproject")
+cursor=conn.cursor()
+
+# =========================================
+# 2. FIND FACULTY
+# =========================================
+
+def find_faculty(faculty_name):
+
+    cursor.execute("""
+        SELECT id, name, dept, desig
+        FROM faculty
+        WHERE name LIKE %s
+        ORDER BY name
+    """, (f"%{faculty_name}%",))
+
+    rows = cursor.fetchall()
+
+    if not rows:
+        return {
+            "error": f"No faculty found matching '{faculty_name}'"
+        }
+
+    if len(rows) > 1:
+        return {
+            "message": "Multiple faculty members found. Please specify the faculty.",
+            "matches": [
+                {
+                    "faculty_id": row[0],
+                    "name": row[1],
+                    "department": row[2],
+                    "designation": row[3]
+                }
+                for row in rows
+            ]
+        }
+
+    return {
+        "faculty_id": rows[0][0],
+        "name": rows[0][1],
+        "department": rows[0][2],
+        "designation": rows[0][3]
+    }
+
+
+# =========================================
+# 2. FACULTY TASK STATISTICS
+# =========================================
+
+def get_faculty_task_statistics(faculty_name):
+
+    faculty = find_faculty(faculty_name)
+
+    if "error" in faculty or "matches" in faculty:
+        return faculty
+
+    cursor.execute("""
+        SELECT
+            COUNT(tm.id),
+            SUM(CASE WHEN tm.status = 0 THEN 1 ELSE 0 END),
+            SUM(CASE WHEN tm.status = 1 THEN 1 ELSE 0 END)
+        FROM taskmanagements tm
+        WHERE tm.facultyid = %s
+    """, (faculty["faculty_id"],))
+
+    row = cursor.fetchone()
+
+    return {
+        "faculty_name": faculty["name"],
+        "department": faculty["department"],
+        "designation": faculty["designation"],
+        "total_assignments": row[0],
+        "pending_assignments": row[1] or 0,
+        "completed_assignments": row[2] or 0
+    }
+
+
+# =========================================
+# 3. FACULTY TASK LIST
+# =========================================
+
+def get_faculty_tasks(faculty_name, status="all"):
+
+    faculty = find_faculty(faculty_name)
+
+    if "error" in faculty or "matches" in faculty:
+        return faculty
+
+    if status not in ["all", "pending", "completed"]:
+        return {"error": "Invalid task status"}
+
+    sql = """
+        SELECT
+            t.id,
+            tm.id,
+            t.name,
+            t.duedate,
+            tm.status,
+            tm.textinfo
+        FROM tasks t
+        JOIN taskmanagements tm
+            ON t.id = tm.taskid
+        WHERE tm.facultyid = %s
+    """
+
+    params = [faculty["faculty_id"]]
+
+    if status == "pending":
+        sql += " AND tm.status = %s"
+        params.append(0)
+
+    elif status == "completed":
+        sql += " AND tm.status = %s"
+        params.append(1)
+
+    sql += " ORDER BY t.duedate ASC"
+
+    cursor.execute(sql, tuple(params))
+
+    rows = cursor.fetchall()
+
+    return {
+        "faculty_name": faculty["name"],
+        "department": faculty["department"],
+        "tasks": [
+            {
+                "task_id": row[0],
+                "assignment_id": row[1],
+                "task_name": row[2],
+                "due_date": str(row[3]) if row[3] else None,
+                "status": "Completed" if row[4] == 1 else "Pending",
+                "remarks": row[5]
+            }
+            for row in rows
+        ]
+    }
+
+
+# =========================================
+# 4. DEPARTMENT TASK STATISTICS
+# =========================================
+
+def get_department_task_statistics(department):
+
+    cursor.execute("""
+        SELECT
+            COUNT(tm.id),
+            SUM(CASE WHEN tm.status = 0 THEN 1 ELSE 0 END),
+            SUM(CASE WHEN tm.status = 1 THEN 1 ELSE 0 END),
+            COUNT(DISTINCT tm.taskid)
+        FROM taskmanagements tm
+        JOIN faculty f
+            ON f.id = tm.facultyid
+        WHERE LOWER(TRIM(f.dept)) = LOWER(TRIM(%s))
+    """, (department,))
+
+    row = cursor.fetchone()
+
+    return {
+        "department": department.upper(),
+        "unique_tasks": row[3],
+        "total_assignments": row[0],
+        "pending_assignments": row[1] or 0,
+        "completed_assignments": row[2] or 0
+    }
+
+
+# =========================================
+# 5. COLLEGE TASK STATISTICS
+# =========================================
+
+def get_college_task_statistics():
+
+    cursor.execute("""
+        SELECT
+            COUNT(id),
+            SUM(CASE WHEN status = 0 THEN 1 ELSE 0 END),
+            SUM(CASE WHEN status = 1 THEN 1 ELSE 0 END),
+            COUNT(DISTINCT taskid)
+        FROM taskmanagements
+    """)
+
+    row = cursor.fetchone()
+
+    cursor.execute("""
+        SELECT COUNT(id)
+        FROM tasks
+    """)
+
+    unique_task_count = cursor.fetchone()[0]
+
+    return {
+        "unique_tasks_created": int(unique_task_count),
+        "unique_tasks_assigned": int(row[3]),
+        "total_assignments": int(row[0]),
+        "pending_assignments": int(row[1]) or 0,
+        "completed_assignments": int(row[2]) or 0
+    }
+
+
+# =========================================
+# 6. OVERDUE TASKS
+# =========================================
+
+def get_overdue_tasks():
+
+    cursor.execute("""
+        SELECT
+            t.id,
+            t.name,
+            t.duedate,
+            f.id,
+            f.name,
+            f.dept,
+            tm.id,
+            tm.textinfo
+        FROM tasks t
+        JOIN taskmanagements tm
+            ON t.id = tm.taskid
+        JOIN faculty f
+            ON f.id = tm.facultyid
+        WHERE tm.status = 0
+          AND t.duedate < CURDATE()
+        ORDER BY t.duedate ASC
+        LIMIT 30
+    """)
+
+    rows = cursor.fetchall()
+
+    return {
+        "overdue_count": len(rows),
+        "overdue_assignments": [
+            {
+                "task_id": row[0],
+                "task_name": row[1],
+                "due_date": str(row[2]) if row[2] else None,
+                "faculty_id": row[3],
+                "faculty_name": row[4],
+                "department": row[5],
+                "assignment_id": row[6],
+                "remarks": row[7]
+            }
+            for row in rows
+        ]
+    }
+
+
+# =========================================
+# 7. TOOL DISPATCHER
+# =========================================
+
+def execute_tool(tool_name, arguments):
+
+    available_tools = {
+        "get_faculty_task_statistics":
+            get_faculty_task_statistics,
+
+        "get_faculty_tasks":
+            get_faculty_tasks,
+
+        "get_department_task_statistics":
+            get_department_task_statistics,
+
+        "get_college_task_statistics":
+            get_college_task_statistics,
+
+        "get_overdue_tasks":
+            get_overdue_tasks
+    }
+
+    function = available_tools.get(tool_name)
+
+    if function is None:
+        return {"error": "Unknown tool"}
+
+    try:
+        return function(**arguments)
+
+    except Exception as e:
+        print("Tool execution error:", repr(e))
+        return {
+            "error": "Database operation failed"
+        }
+
+
+
+# =========================================
+# 8. TOOL DISPATCHER
+# =========================================
+
+
+AI_TOOLS = [
+    {
+        "type": "function",
+        "function": {
+            "name": "get_faculty_task_statistics",
+            "description": "Get pending, completed and total assignments for a faculty member.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "faculty_name": {"type": "string"}
+                },
+                "required": ["faculty_name"]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "get_faculty_tasks",
+            "description": "Get tasks assigned to a faculty member.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "faculty_name": {"type": "string"},
+                    "status": {
+                        "type": "string",
+                        "enum": ["all", "pending", "completed"]
+                    }
+                },
+                "required": ["faculty_name", "status"]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "get_department_task_statistics",
+            "description":  (
+                "Get total, pending, and completed task assignment counts for a "
+                "department (e.g., CSE, ECE, EEE, MECH, CIVIL). Use this for any "
+                "department-level task question, never faculty tools."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "department": {"type": "string"}
+                },
+                "required": ["department"]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "get_college_task_statistics",
+            "description": "Get college-wide task statistics.",
+            "parameters": {
+                "type": "object",
+                "properties": {},
+                "required": []
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "get_overdue_tasks",
+            "description": "Get pending assignments past their due date.",
+            "parameters": {
+                "type": "object",
+                "properties": {},
+                "required": []
+            }
+        }
+    }
+]
+
+
+# =========================================
+# 10. AI AGENT LOOP
+# =========================================
+
+def run_ai_agent(question):
+
+    tool_descriptions = "\n".join(
+        f"- {t['function']['name']}: {t['function']['description']} "
+        f"Parameters: {list(t['function']['parameters']['properties'].keys())}"
+        for t in AI_TOOLS
+    )
+
+    messages = [
+        {
+            "role": "system",
+            "content": f"""
+You are GPREC College Administration Assistant.
+
+Available database tools:
+{tool_descriptions}
+
+On EVERY turn, respond ONLY with valid JSON using ONE of these two formats:
+
+1. To call a tool:
+{{"action": "call_tool", "tool": "<tool_name>", "arguments": {{}}}}
+
+2. To give the final answer to the user (plain English, no code/SQL/JSON inside "answer"):
+{{"action": "final_answer", "answer": "<clear short answer using only observed tool results>"}}
+
+Rules:
+- For any question about faculty, tasks, departments, assignments, or college stats, call a tool first.
+- Never invent numbers or facts.
+- After receiving tool results, return "final_answer" unless you need another tool call.
+"""
+        },
+        {
+            "role": "user",
+            "content": question
+        }
+    ]
+
+    for _ in range(5):
+        response = requests.post(
+            OLLAMA_URL,
+            json={
+                "model": OLLAMA_MODEL,
+                "messages": messages,
+                "format": "json",
+                "stream": False
+            },
+            timeout=120
+        )
+        response.raise_for_status()
+
+        raw_content = response.json()["message"]["content"]
+        messages.append({"role": "assistant", "content": raw_content})
+
+        try:
+            decision = json.loads(raw_content)
+        except json.JSONDecodeError:
+            messages.append({
+                "role": "user",
+                "content": "Invalid JSON. Respond ONLY with valid JSON matching the required format."
+            })
+            continue
+
+        action = decision.get("action")
+
+        if action == "final_answer" or (not action and "answer" in decision):
+            return decision.get("answer", "")
+
+        if action == "call_tool" or decision.get("tool"):
+            tool_name = decision.get("tool")
+            arguments = decision.get("arguments") or {}
+            if isinstance(arguments, str):
+                arguments = json.loads(arguments) if arguments.strip() else {}
+
+            print("Tool:", tool_name)
+            print("Arguments:", arguments)
+
+            tool_result = execute_tool(tool_name, arguments)
+
+            # Use role "user" for observations because gemma3:4b is not trained on role "tool"
+            messages.append({
+                "role": "user",
+                "content": (
+                    f"Observation from tool '{tool_name}':\n"
+                    f"{json.dumps(tool_result, default=str)}\n\n"
+                    f"Now respond with the next JSON action."
+                )
+            })
+            continue
+
+        messages.append({
+            "role": "user",
+            "content": "Respond ONLY with action 'call_tool' or 'final_answer' in JSON."
+        })
+
+    return "Maximum tool calls reached."
